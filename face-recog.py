@@ -44,7 +44,7 @@ for name, emb in known_faces.items():
 def get_similarity(dist, threshold=1.2):
     """
     dist: Euclidean distance
-    threshold: ระยะสูงสุดที่ยอมรับ
+    threshold: ระยะสูงสุดที่ยอมรับ *
     คืนค่า similarity เป็น %
     """
     similarity = max(0, (1 - dist / threshold)) * 100
