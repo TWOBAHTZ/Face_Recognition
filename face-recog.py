@@ -3,57 +3,50 @@ import os
 import numpy as np
 from insightface.app import FaceAnalysis
 
-# -----------------------
-# 1. เตรียมโมเดล InsightFace
-# -----------------------
-app = FaceAnalysis(allowed_modules=['detection', 'recognition'])
-app.prepare(ctx_id=0, det_size=(1024, 1024))  # เพิ่ม det_size เพื่อ detect ใบหน้าเล็ก, ctx_id=-1 ถ้า CPU
+# ----------------------------
+# 🔧 ตั้งค่าโมเดล InsightFace
+# ----------------------------
+app = FaceAnalysis(name='buffalo_l', allowed_modules=['detection', 'recognition'])
+app.prepare(ctx_id=0, det_size=(640, 640))
 
-# -----------------------
-# 2. สร้างฐาน known_faces จากหลายรูปต่อคน
-# -----------------------
+# ----------------------------
+# 📂 โหลดข้อมูลใบหน้าที่รู้จัก
+# ----------------------------
 known_faces = {}
-dataset_dir = 'datasets'  # โฟลเดอร์หลักเก็บรูปคน
+dataset_dir = 'datasets'  # โฟลเดอร์หลักที่เก็บโฟลเดอร์แต่ละคน
 
 for person_name in os.listdir(dataset_dir):
     person_path = os.path.join(dataset_dir, person_name)
-    if os.path.isdir(person_path):
-        embeddings = []
-        for filename in os.listdir(person_path):
-            if filename.lower().endswith(('.jpg', '.png', '.jpeg')):
-                img_path = os.path.join(person_path, filename)
-                img = cv2.imread(img_path)
-                faces = app.get(img)
-                if len(faces) > 0:
-                    embeddings.append(faces[0].embedding)
-                else:
-                    print(f"[Warning] ไม่พบใบหน้าใน {filename}")
-        if embeddings:
-            # ใช้ค่าเฉลี่ย embedding หลายรูป
-            known_faces[person_name] = np.mean(embeddings, axis=0)
-            print(f"[Info] สร้าง embedding ให้ {person_name} จาก {len(embeddings)} รูป")
+    if not os.path.isdir(person_path):
+        continue
 
-# Debug: ตรวจสอบ embedding
-print("\n[Debug] Known faces embeddings:")
-for name, emb in known_faces.items():
-    print(name, emb[:5], emb.shape)
+    embeddings = []
+    for filename in os.listdir(person_path):
+        if not filename.lower().endswith(('.jpg', '.png', '.jpeg')):
+            continue
 
-# -----------------------
-# 3. ฟังก์ชันแปลง distance -> similarity %
-# -----------------------
-def get_similarity(dist, threshold=1.2):
-    """
-    dist: Euclidean distance
-    threshold: ระยะสูงสุดที่ยอมรับ *
-    คืนค่า similarity เป็น %
-    """
-    similarity = max(0, (1 - dist / threshold)) * 100
-    return similarity
+        img_path = os.path.join(person_path, filename)
+        img = cv2.imread(img_path)
+        if img is None:
+            continue
 
-# -----------------------
-# 4. เปิดวิดีโอ
-# -----------------------
-video_capture = cv2.VideoCapture("GPS.mp4")
+        faces = app.get(img)
+        if len(faces) > 0:
+            # ใช้ใบหน้าที่ Align แล้วเพื่อความแม่นยำสูงขึ้น
+            aligned_face = faces[0].normed_embedding
+            emb = aligned_face / np.linalg.norm(aligned_face)
+            embeddings.append(emb)
+
+    if embeddings:
+        known_faces[person_name] = embeddings
+        print(f"[INFO] Loaded {len(embeddings)} faces for {person_name}")
+
+print(f"\n✅ Total registered people: {len(known_faces)}\n")
+
+# ----------------------------
+# 🎥 เปิดกล้องตรวจจับ
+# ----------------------------
+video_capture = cv2.VideoCapture(0)
 
 while True:
     ret, frame = video_capture.read()
@@ -61,49 +54,45 @@ while True:
         break
 
     faces = app.get(frame)
-
     for face in faces:
         bbox = face.bbox.astype(int)
-        embedding = face.embedding
+        embedding = face.normed_embedding / np.linalg.norm(face.normed_embedding)
 
-        # Debug: embedding จากวิดีโอ
-        print("Video face embedding:", embedding[:5], embedding.shape)
-
-        # -----------------------
-        # เปรียบเทียบกับ known_faces
-        # -----------------------
         best_name = "Unknown"
         best_similarity = 0
 
-        for name, known_emb in known_faces.items():
-            embedding_norm = embedding / np.linalg.norm(embedding)
-            known_emb_norm = known_emb / np.linalg.norm(known_emb)
-            dist = np.linalg.norm(embedding_norm - known_emb_norm) / 2  # normalized 0-1
-
-            sim = get_similarity(dist, threshold=1.2)
-            print(f"[Debug] Compare with {name}: dist={dist:.4f}, sim={sim:.2f}%")
+        # ----------------------------
+        # 🔍 เทียบกับทุกคนในฐานข้อมูล
+        # ----------------------------
+        for name, emb_list in known_faces.items():
+            # คำนวณ cosine similarity กับทุก embedding ของคนๆ นั้น
+            sims = [np.dot(embedding, known_emb) for known_emb in emb_list]
+            sim = ((np.max(sims) + 1) / 2) * 100  # แปลงจาก -1~1 → 0~100%
             if sim > best_similarity:
                 best_similarity = sim
                 best_name = name
 
-        # -----------------------
-        # ตรวจสอบ threshold 60%
-        # -----------------------
-        threshold_similarity = 60
-        if best_similarity < threshold_similarity:
+        # ----------------------------
+        # 🎯 แสดงผลลัพธ์
+        # ----------------------------
+        threshold_similarity = 70
+        if best_similarity < threshold_similarity:  # หากความคล้าย < 70% ถือว่า Unknown
             best_name = "Unknown"
-            box_color = (0, 0, 255)  # แดง BGR
-            text = best_name  # ไม่โชว์ %
+            color = (0, 0, 255)  # 🔴 แดง
+            # text = f"{best_name} ({best_similarity:.1f}%)"
+            text = best_name
         else:
-            box_color = (0, 255, 0)  # เขียว BGR
-            text = f"{best_name} ({best_similarity:.1f}%)"  # โชว์ %
+            color = (0, 255, 0)  # 🟢 เขียว
+            text = f"{best_name} ({best_similarity:.1f}%)"
 
-        # แสดงกรอบและข้อความ
-        cv2.rectangle(frame, (bbox[0], bbox[1]), (bbox[2], bbox[3]), box_color, 2)
+        # วาดกรอบ + ชื่อ
+        cv2.rectangle(frame, (bbox[0], bbox[1]), (bbox[2], bbox[3]), color, 2)
         cv2.putText(frame, text, (bbox[0], bbox[1] - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, box_color, 2)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
 
     cv2.imshow('Video', frame)
+
+    # กด 'q' เพื่อออก
     if cv2.waitKey(1) & 0xFF == ord('q'):
         break
 
